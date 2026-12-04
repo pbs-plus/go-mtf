@@ -80,7 +80,13 @@ func (r *Reader) materializeStreams(h *Header) error {
 				// stream length is what the frame reader must consume.
 				r.inData = true
 				r.dataRem = r.streamLen
-				r.dec = newDecoder(r, h.Encrypted, h.Compressed, r.streamLen)
+				
+				// If variable length, set to -1 and let it read as it goes
+				rawLen := r.streamLen
+				if r.streamMediaAttr&StreamMediaVariable != 0 {
+					rawLen = -1
+				}
+				r.dec = newDecoder(r, h.Encrypted, h.Compressed, rawLen)
 				// The logical (uncompressed) size is the descriptor's Displayable
 				// Size for compressed/encrypted objects.
 				if h.DisplayableSize != 0 {

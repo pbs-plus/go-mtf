@@ -106,29 +106,76 @@ var errCorruptFrame = errors.New("mtf: corrupt compression/encryption frame head
 type frameReader struct {
 	r  *Reader
 	n  int64 // raw stream bytes remaining
+	variable bool
 	br []byte
 	bi int
 }
 
 func (f *frameReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
 	if f.bi < len(f.br) {
 		n := copy(p, f.br[f.bi:])
 		f.bi += n
 		return n, nil
 	}
-	if f.n <= 0 {
+
+	for {
+		// Fixed-length streams retain their original behavior.
+		if !f.variable && f.n <= 0 {
+			return 0, io.EOF
+		}
+
+		// A variable stream advances through STAN segments until
+		// the segment marked STREAM_VAR_END is exhausted.
+		if f.variable && f.r.dataRem == 0 {
+			if f.r.streamMediaAttr&StreamMediaVarEnd != 0 {
+				return 0, io.EOF
+			}
+
+			if err := f.r.streamNext(); err != nil {
+				return 0, err
+			}
+
+			if f.r.streamType != StreamSTAN {
+				return 0, fmt.Errorf(
+					"expected STAN segment in variable stream, got %q",
+					f.r.streamType,
+				)
+			}
+
+			// The next STAN segment has its own stream length.
+			f.r.dataRem = f.r.streamLen
+			continue
+		}
+
+		want := int64(len(p))
+		if !f.variable && want > f.n {
+			want = f.n
+		}
+
+		nr, err := f.r.readStreamData(p[:int(want)])
+
+		if !f.variable {
+			f.n -= int64(nr)
+		}
+
+		if nr > 0 {
+			return nr, nil
+		}
+
+		if err != nil {
+			return 0, err
+		}
+
+		if f.variable && f.r.dataRem == 0 {
+			continue
+		}
+
 		return 0, io.EOF
 	}
-	want := min(int64(len(p)), f.n)
-	nr, err := f.r.readStreamData(p[:want])
-	f.n -= int64(nr)
-	if nr > 0 {
-		return nr, nil
-	}
-	if err == nil {
-		err = io.EOF
-	}
-	return 0, err
 }
 
 // decoder streams the decompressed (and, if needed, decrypted) bytes of a
@@ -149,7 +196,7 @@ type decoder struct {
 func newDecoder(r *Reader, enc, comp bool, rawLen int64) *decoder {
 	return &decoder{
 		r:    r,
-		fr:   &frameReader{r: r, n: rawLen},
+		fr:   &frameReader{r: r, n: rawLen, variable: rawLen < 0},
 		enc:  enc,
 		comp: comp,
 		lzs:  newLZSDecoder(),
@@ -188,7 +235,7 @@ func (d *decoder) deliver(p []byte) (int, error) {
 // bytes are decrypted via the registered decryptor first; if none is registered
 // this returns [ErrEncrypted]. Compression is then reversed with LZS.
 func (d *decoder) fill() error {
-	if d.fr.n <= 0 {
+	if !d.fr.variable && d.fr.n <= 0 { // if it is variable length stream allow the -1 length through
 		return io.EOF
 	}
 	f, err := parseFrameHeader(d.fr, d.enc)
